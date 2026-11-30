@@ -3,7 +3,16 @@ server:
   reactive:
     session:
       cookie:
+        # __Host-Http- prefix: browser requires Secure, HttpOnly, Path=/ and no Domain, so a (compromised)
+        # sibling/parent subdomain can not set or overwrite the session cookie (cookie tossing, session fixation)
+        name: __Host-Http-SESSION
+        # always Secure, independent of the request scheme seen by the gateway
+        secure: true
+        # always HttpOnly, session cookie should not be accessible to javascript
+        http-only: true
+        # Lax (not Strict) is required: the OIDC callback is a top-level cross-site navigation from the IdP
         same-site: lax
+        path: /
 
 logging.level:
   reactor.netty.http.server.AccessLog: INFO

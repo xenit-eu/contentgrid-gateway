@@ -1,5 +1,6 @@
 package com.contentgrid.gateway.security;
 
+import static com.contentgrid.gateway.test.util.SessionCookieAssertions.SESSION_COOKIE_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.contentgrid.configuration.api.fragments.ConfigurationFragment;
@@ -111,7 +112,7 @@ class DynamicOidcAuthenticationIntegrationTest extends AbstractKeycloakIntegrati
         this.assertRequest_withSessionCookie(ApplicationId.random(), sessionCookie.getValue())
                 .expectStatus()
                 .is3xxRedirection()
-                .expectHeader().value("Set-Cookie", value -> assertThat(value).startsWith("SESSION="));
+                .expectHeader().value("Set-Cookie", value -> assertThat(value).startsWith(SESSION_COOKIE_NAME + "="));
 
         applicationConfigurationRepository.revoke("test");
     }
@@ -260,7 +261,7 @@ class DynamicOidcAuthenticationIntegrationTest extends AbstractKeycloakIntegrati
             }
 
             if (session != null) {
-                request.cookie("SESSION", session);
+                request.cookie(SESSION_COOKIE_NAME, session);
             }
         });
     }

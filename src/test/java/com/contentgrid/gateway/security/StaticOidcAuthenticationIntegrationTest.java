@@ -1,5 +1,6 @@
 package com.contentgrid.gateway.security;
 
+import static com.contentgrid.gateway.test.util.SessionCookieAssertions.SESSION_COOKIE_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.contentgrid.gateway.security.authority.Actor.ActorType;
@@ -121,7 +122,7 @@ class StaticOidcAuthenticationIntegrationTest extends AbstractKeycloakIntegratio
             request.accept(MediaType.TEXT_HTML, MediaType.ALL);
 
             if (session != null) {
-                request.cookie("SESSION", session);
+                request.cookie(SESSION_COOKIE_NAME, session);
             }
         });
     }

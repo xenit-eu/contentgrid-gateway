@@ -1,5 +1,6 @@
 package com.contentgrid.gateway;
 
+import static com.contentgrid.gateway.test.util.SessionCookieAssertions.SESSION_COOKIE_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import org.junit.jupiter.api.Nested;
@@ -55,13 +56,13 @@ public class OpenPolicyAgentIntegrationTest {
                 .exchange()
                 .returnResult(Void.class)
                 .getResponseCookies()
-                .getFirst("SESSION");
+                .getFirst(SESSION_COOKIE_NAME);
         assertThat(sessionCookie).isNotNull();
 
         return http.get()
                 .uri("/me")
                 .accept(MediaType.APPLICATION_JSON)
-                .cookie("SESSION", sessionCookie.getValue())
+                .cookie(SESSION_COOKIE_NAME, sessionCookie.getValue())
                 .exchange();
     }
 
