@@ -8,7 +8,6 @@ import com.contentgrid.gateway.GatewayApplication;
 import com.contentgrid.gateway.runtime.session.PartitionedWebSessionManagerTest.TestController;
 import static com.contentgrid.gateway.test.util.SessionCookieAssertions.SESSION_COOKIE_NAME;
 import static com.contentgrid.gateway.test.util.SessionCookieAssertions.assertOnlyHardenedSessionCookie;
-import static com.contentgrid.gateway.test.util.SessionCookieAssertions.assertSessionCookieDeleted;
 
 import com.contentgrid.gateway.test.util.LoggingExchangeFilterFunction;
 import java.time.Duration;
@@ -110,6 +109,7 @@ class PartitionedWebSessionManagerTest {
                 .returnResult(Void.class).getResponseCookies().getFirst(SESSION_COOKIE_NAME);
         assertThat(sessionCookie).isNotNull();
 
+        // A logout overwrites the session cookie
         var logoutCookies = client
                 .mutateWith(mockOAuth2Login())
                 .post()
@@ -119,7 +119,8 @@ class PartitionedWebSessionManagerTest {
                 .expectStatus().is3xxRedirection()
                 .returnResult(Void.class).getResponseCookies();
 
-        assertSessionCookieDeleted(logoutCookies);
+        var logoutSessionCookie = assertOnlyHardenedSessionCookie(logoutCookies);
+        assertThat(logoutSessionCookie.getValue()).isNotEqualTo(sessionCookie.getValue());
 
         // the server-side session is gone: re-using the old session id yields a new, empty session
         var newSessionCookie = client

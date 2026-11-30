@@ -55,7 +55,6 @@ import org.springframework.security.web.server.DelegatingServerAuthenticationEnt
 import org.springframework.security.web.server.SecurityWebFilterChain;
 import org.springframework.security.web.server.authentication.logout.RedirectServerLogoutSuccessHandler;
 import org.springframework.security.web.server.authentication.logout.ServerLogoutSuccessHandler;
-import org.springframework.security.web.server.authentication.logout.WebSessionServerLogoutHandler;
 import org.springframework.security.web.server.authorization.AuthorizationContext;
 import org.springframework.security.web.server.context.WebSessionServerSecurityContextRepository;
 import org.springframework.security.web.server.header.XFrameOptionsServerHttpHeadersWriter.Mode;
@@ -234,11 +233,8 @@ public class GatewayApplication {
                 authenticationRefresher
         ));
 
-        // on logout, clear the security context AND invalidate the web session,
-        // which also expires the session cookie in the browser
-        http.logout(logout -> logout
-                .logoutHandler(handlers -> handlers.add(new WebSessionServerLogoutHandler()))
-                .logoutSuccessHandler(logoutSuccessHandler));
+        // do we need to do anything special for logout ?
+        http.logout(logout -> logout.logoutSuccessHandler(logoutSuccessHandler));
 
         http.cors(cors -> cors.configurationSource(corsConfig));
 
