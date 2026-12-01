@@ -1,5 +1,7 @@
 package com.contentgrid.gateway.security;
 
+import static com.contentgrid.gateway.test.util.SessionCookieAssertions.SESSION_COOKIE_NAME;
+import static com.contentgrid.gateway.test.util.SessionCookieAssertions.assertOnlyHardenedSessionCookie;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.contentgrid.configuration.applications.ApplicationId;
@@ -273,14 +275,13 @@ abstract class AbstractKeycloakIntegrationTest {
                             .hasParameter("client_id", client.clientId())
                             .hasParameter("scope", "openid profile email");
                 })
-                .expectCookie().exists("SESSION")
-                .expectCookie().httpOnly("SESSION", true)
-                .expectCookie().sameSite("SESSION", "Lax")
                 .expectBody().isEmpty();
+
+        var sessionCookie = assertOnlyHardenedSessionCookie(authzCodeRequestRedirect.getResponseCookies());
 
         return new ConfidentialAuthorizationCodeRequest(
                 Objects.requireNonNull(authzCodeRequestRedirect.getResponseHeaders().getLocation()),
-                Objects.requireNonNull(authzCodeRequestRedirect.getResponseCookies().toSingleValueMap().get("SESSION")).getValue()
+                sessionCookie.getValue()
         );
     }
 
@@ -375,19 +376,19 @@ abstract class AbstractKeycloakIntegrationTest {
         // follow the authzCodeResponse redirectURI  back to the gateway + SESSION cookie from the authzCodeRequest
         var request = this.http.get()
                 .uri(authzCodeResponse.redirectURI())
-                .cookie("SESSION", session);
+                .cookie(SESSION_COOKIE_NAME, session);
 
         if (appId != null) {
             request.header("Test-ApplicationId", appId.getValue());
         }
 
-        var authorizationCodeResponse = request.exchange()
+        var authorizationCodeResponseCookies = request.exchange()
                 .expectStatus().is3xxRedirection()
                 .expectHeader().location("/")
-                .expectCookie().exists("SESSION")
-                .expectBody().isEmpty();
+                .expectBody().isEmpty()
+                .getResponseCookies();
 
-        return authorizationCodeResponse.getResponseCookies().toSingleValueMap().get("SESSION");
+        return assertOnlyHardenedSessionCookie(authorizationCodeResponseCookies);
     }
 
     TokenResponse performPublicAuthorizationCodeFlow(Realm realm, PublicClientRegistration client, UserCredentials user)

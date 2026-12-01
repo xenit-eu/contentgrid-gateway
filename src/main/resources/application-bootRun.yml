@@ -34,6 +34,15 @@ logging.level:
 
 server:
   port: 9080
+  # Local development only: the gateway is reached over plain http on a non-localhost host (e.g. 172.17.0.1 or
+  # host.docker.internal), where browsers reject Secure cookies and __Host- prefixed cookies.
+  # A __Host-Http- cookie without Secure is rejected too, so the prefix has to be dropped as well.
+  # Other session cookie attributes remain as configured in application.yml.
+  reactive:
+    session:
+      cookie:
+        name: SESSION
+        secure: false
 
 management:
   server:
