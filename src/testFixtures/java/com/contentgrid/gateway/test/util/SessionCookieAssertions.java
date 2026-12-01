@@ -31,14 +31,16 @@ public final class SessionCookieAssertions {
         assertThat(cookie.isSecure()).isTrue();
         // HttpOnly: session cookie should not be accessible to javascript
         assertThat(cookie.isHttpOnly()).isTrue();
+        // no Path: path separation is not a security measure
         assertThat(cookie.getPath()).isEqualTo("/");
-        // Domain: specifying "Domain" is less restrictive, because that also implies subdomains
+        // no Domain: session cookie should not be accessible to subdomains
         assertThat(cookie.getDomain()).isNull();
         // Lax: the OIDC callback is a top-level cross-site navigation from the IdP
         assertThat(cookie.getSameSite()).isEqualTo("Lax");
-        assertThat(cookie.getValue()).isNotEmpty();
         // no Max-Age/Expires: cookie is deleted when the browser session ends
         assertThat(cookie.getMaxAge()).isNegative();
+        // Session cookie has a non-empty value
+        assertThat(cookie.getValue()).isNotEmpty();
         return cookie;
     }
 }
