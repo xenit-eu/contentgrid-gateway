@@ -4,18 +4,36 @@ import com.contentgrid.gateway.runtime.config.kubernetes.KubernetesLabels;
 import io.fabric8.kubernetes.api.model.LabelSelector;
 import io.fabric8.kubernetes.api.model.LabelSelectorBuilder;
 import io.fabric8.kubernetes.api.model.Service;
+import io.fabric8.kubernetes.api.model.discovery.v1.Endpoint;
+import io.fabric8.kubernetes.api.model.discovery.v1.EndpointConditions;
+import io.fabric8.kubernetes.api.model.discovery.v1.EndpointSlice;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.informers.ResourceEventHandler;
 import io.fabric8.kubernetes.client.informers.SharedIndexInformer;
+import io.fabric8.kubernetes.client.informers.cache.Cache;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
+import java.util.stream.Stream;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.cloud.client.ServiceInstance;
 import org.springframework.cloud.kubernetes.fabric8.loadbalancer.Fabric8ServiceInstanceMapper;
 
 @Slf4j
 @RequiredArgsConstructor
 public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseable {
+
+    private static final String SERVICE_NAME_LABEL = "kubernetes.io/service-name";
+    private static final String INDEX_SLICE_BY_SERVICE_NAME = "slice-by-service-name";
+
+    private static final LabelSelector selector = new LabelSelectorBuilder()
+            .addToMatchLabels(KubernetesLabels.CONTENTGRID_SERVICETYPE, "api")
+            .build();
 
     private final KubernetesClient client;
     private final String namespace;
@@ -26,47 +44,115 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
 
     private final Fabric8ServiceInstanceMapper mapper;
 
-    private SharedIndexInformer<Service> informer;
+    private SharedIndexInformer<Service> serviceInformer;
+    private SharedIndexInformer<EndpointSlice> endpointSliceInformer;
 
-    private static final LabelSelector selector = new LabelSelectorBuilder()
-            .addToMatchLabels(KubernetesLabels.CONTENTGRID_SERVICETYPE, "api")
-            .build();
+    private final Object lock = new Object();
+    private final Map<String, Offered> offered = new HashMap<>();
+
+    private record Offered(ServiceInstance instance, String resourceVersion) {
+    }
 
     // TODO this should by a bean-init method
     @Override
     public void discoverApis() {
-        this.informer = client.services()
+        this.endpointSliceInformer = client.discovery().v1()
+                .endpointSlices()
                 .inNamespace(namespace)
                 .withLabelSelector(selector)
-                .inform(new ResourceEventHandler<Service>() {
-                    @Override
-                    public void onAdd(Service obj) {
-                        var service = mapper.map(obj);
-                        serviceAddedHandler.handleServiceAdded(service);
-                        log.info("{} discovered", service);
-                    }
+                .runnableInformer(resyncInterval.toMillis())
+                .addIndexers(Map.of(INDEX_SLICE_BY_SERVICE_NAME, slice -> serviceNameOf(slice).map(List::of).orElse(List.of())))
+                .addEventHandler(new ReconcilingEventHandler<>(slice -> serviceNameOf(slice).stream()));
 
-                    @Override
-                    public void onUpdate(Service oldObj, Service newObj) {
-                        // Only trigger an update when the service has actually changed
-                        if(!Objects.equals(oldObj.getMetadata().getResourceVersion(), newObj.getMetadata().getResourceVersion())) {
-                            this.onAdd(newObj);
-                        }
-                    }
+        this.serviceInformer = client.services()
+                .inNamespace(namespace)
+                .withLabelSelector(selector)
+                .runnableInformer(resyncInterval.toMillis())
+                .addEventHandler(new ReconcilingEventHandler<>(service -> Stream.of(service.getMetadata().getName())));
 
-                    @Override
-                    public void onDelete(Service obj, boolean deletedFinalStateUnknown) {
-                        var service = mapper.map(obj);
-                        serviceDeletedHandler.handleServiceDeleted(service);
-                        log.info("{} deleted", service);
-                    }
-                }, resyncInterval.toMillis());
+        this.endpointSliceInformer.run();
+        this.serviceInformer.run();
+    }
+
+    private void reconcile(String serviceName) {
+        synchronized (lock) {
+            var service = serviceInformer.getStore().getByKey(Cache.namespaceKeyFunc(namespace, serviceName));
+            var previous = offered.get(serviceName);
+
+            if (service == null || !hasReadyEndpoint(serviceName)) {
+                if (previous != null) {
+                    offered.remove(serviceName);
+                    serviceDeletedHandler.handleServiceDeleted(previous.instance());
+                    log.info("{} deleted", previous.instance());
+                }
+                return;
+            }
+
+            var resourceVersion = service.getMetadata().getResourceVersion();
+            if (previous != null && previous.resourceVersion().equals(resourceVersion)) {
+                return;
+            }
+
+            var instance = mapper.map(service);
+            // a Service recreated under the same name has a new UID
+            if (previous != null && !Objects.equals(previous.instance().getInstanceId(), instance.getInstanceId())) {
+                serviceDeletedHandler.handleServiceDeleted(previous.instance());
+            }
+            offered.put(serviceName, new Offered(instance, resourceVersion));
+            serviceAddedHandler.handleServiceAdded(instance);
+            log.info("{} discovered", instance);
+        }
+    }
+
+    private boolean hasReadyEndpoint(String serviceName) {
+        return endpointSliceInformer.getIndexer().byIndex(INDEX_SLICE_BY_SERVICE_NAME, serviceName).stream()
+                .map(EndpointSlice::getEndpoints)
+                .filter(Objects::nonNull)
+                .flatMap(List::stream)
+                .anyMatch(KubernetesServiceDiscovery::isReady);
+    }
+
+    private static boolean isReady(Endpoint endpoint) {
+        // A missing ready condition means ready, see the EndpointConditions API docs
+        return Optional.ofNullable(endpoint.getConditions())
+                .map(EndpointConditions::getReady)
+                .orElse(true);
+    }
+
+    private static Optional<String> serviceNameOf(EndpointSlice slice) {
+        return Optional.ofNullable(slice.getMetadata().getLabels().get(SERVICE_NAME_LABEL));
+    }
+
+    @RequiredArgsConstructor
+    private class ReconcilingEventHandler<T> implements ResourceEventHandler<T> {
+
+        private final Function<T, Stream<String>> serviceNames;
+
+        @Override
+        public void onAdd(T obj) {
+            serviceNames.apply(obj).forEach(KubernetesServiceDiscovery.this::reconcile);
+        }
+
+        @Override
+        public void onUpdate(T oldObj, T newObj) {
+            Stream.concat(serviceNames.apply(oldObj), serviceNames.apply(newObj))
+                    .distinct()
+                    .forEach(KubernetesServiceDiscovery.this::reconcile);
+        }
+
+        @Override
+        public void onDelete(T obj, boolean deletedFinalStateUnknown) {
+            serviceNames.apply(obj).forEach(KubernetesServiceDiscovery.this::reconcile);
+        }
     }
 
     @Override
-    public void close() throws Exception {
-        if(this.informer != null) {
-            this.informer.close();
+    public void close() {
+        if (this.serviceInformer != null) {
+            this.serviceInformer.close();
+        }
+        if (this.endpointSliceInformer != null) {
+            this.endpointSliceInformer.close();
         }
     }
 }
