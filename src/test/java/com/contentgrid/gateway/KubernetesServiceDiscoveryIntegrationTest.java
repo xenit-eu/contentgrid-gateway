@@ -16,6 +16,8 @@ import io.fabric8.kubernetes.api.model.NamespaceBuilder;
 import io.fabric8.kubernetes.api.model.Service;
 import io.fabric8.kubernetes.api.model.ServiceBuilder;
 import io.fabric8.kubernetes.api.model.ServicePortBuilder;
+import io.fabric8.kubernetes.api.model.discovery.v1.EndpointSlice;
+import io.fabric8.kubernetes.api.model.discovery.v1.EndpointSliceBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientBuilder;
 import io.netty.resolver.HostsFileEntriesResolver;
@@ -26,14 +28,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
@@ -55,11 +56,10 @@ import org.testcontainers.shaded.org.awaitility.core.ConditionTimeoutException;
 import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
 
+@Slf4j
 @Tag("integration")
 @Testcontainers
 public class KubernetesServiceDiscoveryIntegrationTest {
-
-    private static final Logger logger = LoggerFactory.getLogger(KubernetesServiceDiscoveryIntegrationTest.class);
 
     @Container
     private static final K3sContainer K8S = new K3sContainer(DockerImageName.parse("rancher/k3s:latest"));
@@ -88,7 +88,7 @@ public class KubernetesServiceDiscoveryIntegrationTest {
                                 if (inetHost.endsWith(".default.svc.cluster.local")) {
                                     try {
                                         var containerHostIp = InetAddress.getByName(NGINX.getHost());
-                                        logger.info("DNS lookup '{}' (types:{}) -> {}", inetHost,
+                                        log.info("DNS lookup '{}' (types:{}) -> {}", inetHost,
                                                 resolvedAddressTypes, containerHostIp);
                                         return containerHostIp;
                                     } catch (UnknownHostException e) {
@@ -189,8 +189,9 @@ public class KubernetesServiceDiscoveryIntegrationTest {
             try (KubernetesClient client = new KubernetesClientBuilder().withConfig(fromKubeconfig(K8S.getKubeConfigYaml()))
                     .build()) {
                 client.resource(service).inNamespace("default").create();
+                client.resource(endpointSlice(service, true)).inNamespace("default").serverSideApply();
                 client.resource(configMap).inNamespace("default").create();
-                logger.info("Created k8s resources");
+                log.info("Created k8s resources");
             }
 
             await()
@@ -293,8 +294,9 @@ public class KubernetesServiceDiscoveryIntegrationTest {
                     .build()) {
                 client.resource(new NamespaceBuilder().withNewMetadata().withName("resynctest").endMetadata().build()).create();
                 client.resource(service).inNamespace("resynctest").create();
+                client.resource(endpointSlice(service, true)).inNamespace("resynctest").serverSideApply();
                 client.resource(configMap).inNamespace("resynctest").create();
-                logger.info("Created k8s resources");
+                log.info("Created k8s resources");
             }
 
             // Wait until the first service is registerd
@@ -380,8 +382,9 @@ public class KubernetesServiceDiscoveryIntegrationTest {
             try (KubernetesClient client = new KubernetesClientBuilder().withConfig(fromKubeconfig(K8S.getKubeConfigYaml()))
                     .build()) {
                 client.resource(service).inNamespace("default").create();
+                client.resource(endpointSlice(service, true)).inNamespace("default").serverSideApply();
                 client.resource(configMap).inNamespace("default").create();
-                logger.info("Created k8s resources");
+                log.info("Created k8s resources");
             }
 
             // Without the skip the gateway would query the (unreachable) OPA with the "0 == 1" deny sentinel
@@ -401,6 +404,102 @@ public class KubernetesServiceDiscoveryIntegrationTest {
                                 .value(body -> assertThat(body).isEqualTo("Hello ContentGrid!"));
                     });
         }
+    }
+
+    @Nested
+    @Import(KindClientConfiguration.class)
+    @SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = {
+            "contentgrid.gateway.runtime-platform.enabled=true",
+            "spring.main.cloud-platform=kubernetes",
+            "servicediscovery.namespace=readinesstest",
+            "servicediscovery.enabled=true"
+    })
+    class ReadinessTest {
+
+        @Autowired
+        ServiceCatalog serviceCatalog;
+
+        @Test
+        void serviceIsOnlyOfferedWhileItHasAReadyEndpoint() {
+            var namespace = "readinesstest";
+            var appId = ApplicationId.random();
+            var deploymentId = DeploymentId.random();
+
+            Service service = new ServiceBuilder()
+                    .withNewMetadata()
+                    .withName("integration-test-readiness-service")
+                    .withLabels(Map.of(
+                            "app.kubernetes.io/managed-by", "contentgrid",
+                            "app.contentgrid.com/service-type", "api",
+                            "app.contentgrid.com/application-id", appId.toString(),
+                            "app.contentgrid.com/deployment-id", deploymentId.toString()
+                    ))
+                    .endMetadata()
+                    .withNewSpec()
+                    .withPorts(new ServicePortBuilder().withPort(NGINX.getFirstMappedPort()).withName("http").build())
+                    // matches no pods, so the EndpointSlice controller adds a slice with "endpoints": null
+                    .withSelector(Map.of("app.contentgrid.com/deployment-id", deploymentId.toString()))
+                    .endSpec()
+                    .build();
+
+            try (KubernetesClient client = new KubernetesClientBuilder().withConfig(fromKubeconfig(K8S.getKubeConfigYaml()))
+                    .build()) {
+                client.resource(new NamespaceBuilder().withNewMetadata().withName(namespace).endMetadata().build()).create();
+                client.resource(service).inNamespace(namespace).create();
+                await("controller created an empty EndpointSlice")
+                        .atMost(30, TimeUnit.SECONDS)
+                        .until(() -> !client.discovery().v1().endpointSlices().inNamespace(namespace)
+                                .withLabel("kubernetes.io/service-name", service.getMetadata().getName())
+                                .withLabel("endpointslice.kubernetes.io/managed-by", "endpointslice-controller.k8s.io")
+                                .list().getItems().isEmpty());
+                client.resource(endpointSlice(service, false)).inNamespace(namespace).serverSideApply();
+
+                await("not offered without a ready endpoint")
+                        .during(Duration.ofSeconds(3))
+                        .atMost(Duration.ofSeconds(5))
+                        .until(() -> serviceCatalog.findByApplicationId(appId).isEmpty());
+
+                client.resource(endpointSlice(service, true)).inNamespace(namespace).serverSideApply();
+                await("offered once an endpoint is ready")
+                        .atMost(30, TimeUnit.SECONDS)
+                        .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).hasSize(1));
+
+                client.resource(endpointSlice(service, false)).inNamespace(namespace).serverSideApply();
+                await("withdrawn once no endpoint is ready")
+                        .atMost(30, TimeUnit.SECONDS)
+                        .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).isEmpty());
+
+                client.resource(endpointSlice(service, true)).inNamespace(namespace).serverSideApply();
+                await("offered again once an endpoint is ready")
+                        .atMost(30, TimeUnit.SECONDS)
+                        .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).hasSize(1));
+
+                client.resource(service).inNamespace(namespace).delete();
+                await("withdrawn once the service is deleted")
+                        .atMost(30, TimeUnit.SECONDS)
+                        .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).isEmpty());
+            }
+        }
+    }
+
+    private static EndpointSlice endpointSlice(Service service, boolean ready) {
+        var serviceName = service.getMetadata().getName();
+        return new EndpointSliceBuilder()
+                .withNewMetadata()
+                .withName(serviceName + "-test")
+                .withLabels(Map.of(
+                        "kubernetes.io/service-name", serviceName,
+                        "endpointslice.kubernetes.io/managed-by", "integration-test",
+                        "app.contentgrid.com/service-type", "api"
+                ))
+                .endMetadata()
+                .withAddressType("IPv4")
+                .addNewEndpoint()
+                .withAddresses("10.0.0.1")
+                .withNewConditions().withReady(ready).endConditions()
+                .endEndpoint()
+                .addNewPort().withName("http").withPort(NGINX.getFirstMappedPort()).withProtocol("TCP").endPort()
+                .build();
     }
 
 }
