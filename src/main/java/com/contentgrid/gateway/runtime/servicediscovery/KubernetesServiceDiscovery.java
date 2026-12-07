@@ -10,7 +10,6 @@ import io.fabric8.kubernetes.api.model.discovery.v1.EndpointSlice;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.informers.ResourceEventHandler;
 import io.fabric8.kubernetes.client.informers.SharedIndexInformer;
-import io.fabric8.kubernetes.client.informers.cache.Cache;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -28,6 +27,7 @@ import org.springframework.cloud.kubernetes.fabric8.loadbalancer.Fabric8ServiceI
 public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseable {
 
     private static final String SERVICE_NAME_LABEL = "kubernetes.io/service-name";
+    private static final String INDEX_SERVICE_BY_NAME = "service-by-name";
     private static final String INDEX_SLICE_BY_SERVICE_NAME = "slice-by-service-name";
 
     private static final LabelSelector selector = new LabelSelectorBuilder()
@@ -67,6 +67,7 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
                 .inNamespace(namespace)
                 .withLabelSelector(selector)
                 .runnableInformer(resyncInterval.toMillis())
+                .addIndexers(Map.of(INDEX_SERVICE_BY_NAME, service -> List.of(service.getMetadata().getName())))
                 .addEventHandler(new ReconcilingEventHandler<>(service -> Optional.of(service.getMetadata().getName())));
 
         this.endpointSliceInformer.run();
@@ -75,10 +76,10 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
 
     private void reconcile(String serviceName) {
         synchronized (lock) {
-            var service = serviceInformer.getStore().getByKey(Cache.namespaceKeyFunc(namespace, serviceName));
+            var service = serviceInformer.getIndexer().byIndex(INDEX_SERVICE_BY_NAME, serviceName).stream().findFirst();
             var previous = offered.get(serviceName);
 
-            if (service == null || !hasReadyEndpoint(serviceName)) {
+            if (service.isEmpty() || !hasReadyEndpoint(serviceName)) {
                 if (previous != null) {
                     offered.remove(serviceName);
                     serviceDeletedHandler.handleServiceDeleted(previous.instance());
@@ -87,12 +88,12 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
                 return;
             }
 
-            var resourceVersion = service.getMetadata().getResourceVersion();
+            var resourceVersion = service.get().getMetadata().getResourceVersion();
             if (previous != null && previous.resourceVersion().equals(resourceVersion)) {
                 return;
             }
 
-            var instance = mapper.map(service);
+            var instance = mapper.map(service.get());
             // a Service recreated under the same name has a new UID
             if (previous != null && !Objects.equals(previous.instance().getInstanceId(), instance.getInstanceId())) {
                 serviceDeletedHandler.handleServiceDeleted(previous.instance());
