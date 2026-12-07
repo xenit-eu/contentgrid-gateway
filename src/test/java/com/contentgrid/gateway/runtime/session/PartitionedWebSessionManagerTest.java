@@ -6,6 +6,9 @@ import static org.springframework.security.test.web.reactive.server.SecurityMock
 
 import com.contentgrid.gateway.GatewayApplication;
 import com.contentgrid.gateway.runtime.session.PartitionedWebSessionManagerTest.TestController;
+import static com.contentgrid.gateway.test.util.SessionCookieAssertions.SESSION_COOKIE_NAME;
+import static com.contentgrid.gateway.test.util.SessionCookieAssertions.assertOnlyHardenedSessionCookie;
+
 import com.contentgrid.gateway.test.util.LoggingExchangeFilterFunction;
 import java.time.Duration;
 import java.util.Map;
@@ -34,7 +37,6 @@ import org.springframework.web.server.WebSession;
 @Import(TestController.class)
 class PartitionedWebSessionManagerTest {
 
-    private static final String SESSION_COOKIE_NAME = "SESSION";
 
     @Controller
     static class TestController {
@@ -70,29 +72,69 @@ class PartitionedWebSessionManagerTest {
 
     @Test
     void sessionCookie_attributes() {
+        var cookies = client
+                .mutateWith(mockOAuth2Login())
+                .get()
+                .uri("https://app.userapps.contentgrid.cloud/test")
+                .exchange()
+                .expectStatus().isOk()
+                .returnResult(Void.class).getResponseCookies();
 
+        // __Host-Http- prefix, Secure, HttpOnly, Path=/, no Domain, SameSite=Lax, no Max-Age; and no other cookies
+        assertOnlyHardenedSessionCookie(cookies);
+    }
+
+    @Test
+    void sessionCookie_attributes_plainHttp() {
+        // Secure must not depend on the scheme the gateway sees (e.g. missing X-Forwarded-Proto behind a proxy)
+        var cookies = client
+                .mutateWith(mockOAuth2Login())
+                .get()
+                .uri("http://app.userapps.contentgrid.cloud/test")
+                .exchange()
+                .expectStatus().isOk()
+                .returnResult(Void.class).getResponseCookies();
+
+        assertOnlyHardenedSessionCookie(cookies);
+    }
+
+    @Test
+    void logout_invalidatesSession_andDeletesSessionCookie() {
         var sessionCookie = client
                 .mutateWith(mockOAuth2Login())
                 .get()
                 .uri("https://app.userapps.contentgrid.cloud/test")
                 .exchange()
                 .expectStatus().isOk()
-                .expectCookie().exists(SESSION_COOKIE_NAME)
                 .returnResult(Void.class).getResponseCookies().getFirst(SESSION_COOKIE_NAME);
-
         assertThat(sessionCookie).isNotNull();
-        assertThat(sessionCookie.getValue()).isNotEmpty();
 
-        // HttpOnly: session cookie should not be accessible to javascript
-        assertThat(sessionCookie.isHttpOnly()).isTrue();
-        // Secure: only send session cookie over HTTPS
-        assertThat(sessionCookie.isSecure()).isTrue();
-        // Max-Age: Negative Max-Age means cookie is deleted when the browser session ends
-        assertThat(sessionCookie.getMaxAge()).isNegative();
-        // Domain: specifying "Domain" is less restrictive, because that also implies subdomains
-        assertThat(sessionCookie.getDomain()).isNull();
-        // SameSite: Lax; cookie is sent in a first-party context or following a link to the origin
-        assertThat(sessionCookie.getSameSite()).isEqualTo("Lax");
+        // A logout overwrites the session cookie
+        var logoutCookies = client
+                .mutateWith(mockOAuth2Login())
+                .post()
+                .uri("https://app.userapps.contentgrid.cloud/logout")
+                .cookie(SESSION_COOKIE_NAME, sessionCookie.getValue())
+                .exchange()
+                .expectStatus().is3xxRedirection()
+                .returnResult(Void.class).getResponseCookies();
+
+        var logoutSessionCookie = assertOnlyHardenedSessionCookie(logoutCookies);
+        assertThat(logoutSessionCookie.getValue()).isNotEqualTo(sessionCookie.getValue());
+
+        // the server-side session is gone: re-using the old session id yields a new, empty session
+        var newSessionCookie = client
+                .mutateWith(mockOAuth2Login())
+                .get()
+                .uri("https://app.userapps.contentgrid.cloud/test")
+                .cookie(SESSION_COOKIE_NAME, sessionCookie.getValue())
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.previous-request-id").isEqualTo("null")
+                .returnResult().getResponseCookies().getFirst(SESSION_COOKIE_NAME);
+        assertThat(newSessionCookie)
+                .isNotNull()
+                .extracting(HttpCookie::getValue).isNotEqualTo(sessionCookie.getValue());
     }
 
     @Test
@@ -116,7 +158,7 @@ class PartitionedWebSessionManagerTest {
                 .mutateWith(mockOAuth2Login())
                 .get()
                 .uri("https://app.userapps.contentgrid.cloud/test")
-                .cookie("SESSION", sessionCookie.getValue())
+                .cookie(SESSION_COOKIE_NAME, sessionCookie.getValue())
                 .exchange()
                 .expectStatus().isOk()
                 .expectHeader().doesNotExist("Set-Cookie")
@@ -142,7 +184,7 @@ class PartitionedWebSessionManagerTest {
                 .mutateWith(mockOAuth2Login())
                 .get()
                 .uri("https://other.userapps.contentgrid.cloud/test")
-                .cookie("SESSION", sessionCookie.getValue())
+                .cookie(SESSION_COOKIE_NAME, sessionCookie.getValue())
                 .exchange()
                 .expectStatus().isOk()
                 .expectCookie().exists(SESSION_COOKIE_NAME)
