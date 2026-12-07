@@ -16,11 +16,12 @@ import io.fabric8.kubernetes.api.model.NamespaceBuilder;
 import io.fabric8.kubernetes.api.model.Service;
 import io.fabric8.kubernetes.api.model.ServiceBuilder;
 import io.fabric8.kubernetes.api.model.ServicePortBuilder;
-import io.fabric8.kubernetes.api.model.discovery.v1.EndpointSlice;
-import io.fabric8.kubernetes.api.model.discovery.v1.EndpointSliceBuilder;
+import io.fabric8.kubernetes.api.model.apps.Deployment;
+import io.fabric8.kubernetes.api.model.apps.DeploymentBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientBuilder;
 import io.netty.resolver.HostsFileEntriesResolver;
+import java.io.ByteArrayOutputStream;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.time.Duration;
@@ -189,7 +190,7 @@ public class KubernetesServiceDiscoveryIntegrationTest {
             try (KubernetesClient client = new KubernetesClientBuilder().withConfig(fromKubeconfig(K8S.getKubeConfigYaml()))
                     .build()) {
                 client.resource(service).inNamespace("default").create();
-                client.resource(endpointSlice(service, true)).inNamespace("default").serverSideApply();
+                client.resource(deployment(deploymentId, true)).inNamespace("default").create();
                 client.resource(configMap).inNamespace("default").create();
                 log.info("Created k8s resources");
             }
@@ -294,7 +295,7 @@ public class KubernetesServiceDiscoveryIntegrationTest {
                     .build()) {
                 client.resource(new NamespaceBuilder().withNewMetadata().withName("resynctest").endMetadata().build()).create();
                 client.resource(service).inNamespace("resynctest").create();
-                client.resource(endpointSlice(service, true)).inNamespace("resynctest").serverSideApply();
+                client.resource(deployment(deploymentId, true)).inNamespace("resynctest").create();
                 client.resource(configMap).inNamespace("resynctest").create();
                 log.info("Created k8s resources");
             }
@@ -382,7 +383,7 @@ public class KubernetesServiceDiscoveryIntegrationTest {
             try (KubernetesClient client = new KubernetesClientBuilder().withConfig(fromKubeconfig(K8S.getKubeConfigYaml()))
                     .build()) {
                 client.resource(service).inNamespace("default").create();
-                client.resource(endpointSlice(service, true)).inNamespace("default").serverSideApply();
+                client.resource(deployment(deploymentId, true)).inNamespace("default").create();
                 client.resource(configMap).inNamespace("default").create();
                 log.info("Created k8s resources");
             }
@@ -452,24 +453,31 @@ public class KubernetesServiceDiscoveryIntegrationTest {
                                 .withLabel("kubernetes.io/service-name", service.getMetadata().getName())
                                 .withLabel("endpointslice.kubernetes.io/managed-by", "endpointslice-controller.k8s.io")
                                 .list().getItems().isEmpty());
-                client.resource(endpointSlice(service, false)).inNamespace(namespace).serverSideApply();
+                client.resource(deployment(deploymentId, false)).inNamespace(namespace).create();
+                await("pod is running but not ready")
+                        .atMost(2, TimeUnit.MINUTES)
+                        .until(() -> client.pods().inNamespace(namespace)
+                                .withLabel("app.contentgrid.com/deployment-id", deploymentId.toString())
+                                .list().getItems().stream()
+                                .anyMatch(pod -> pod.getStatus().getContainerStatuses().stream()
+                                        .anyMatch(status -> status.getState().getRunning() != null)));
 
                 await("not offered without a ready endpoint")
                         .during(Duration.ofSeconds(3))
                         .atMost(Duration.ofSeconds(5))
                         .until(() -> serviceCatalog.findByApplicationId(appId).isEmpty());
 
-                client.resource(endpointSlice(service, true)).inNamespace(namespace).serverSideApply();
+                setReady(client, namespace, deploymentId, true);
                 await("offered once an endpoint is ready")
                         .atMost(30, TimeUnit.SECONDS)
                         .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).hasSize(1));
 
-                client.resource(endpointSlice(service, false)).inNamespace(namespace).serverSideApply();
+                setReady(client, namespace, deploymentId, false);
                 await("withdrawn once no endpoint is ready")
                         .atMost(30, TimeUnit.SECONDS)
                         .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).isEmpty());
 
-                client.resource(endpointSlice(service, true)).inNamespace(namespace).serverSideApply();
+                setReady(client, namespace, deploymentId, true);
                 await("offered again once an endpoint is ready")
                         .atMost(30, TimeUnit.SECONDS)
                         .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).hasSize(1));
@@ -482,24 +490,50 @@ public class KubernetesServiceDiscoveryIntegrationTest {
         }
     }
 
-    private static EndpointSlice endpointSlice(Service service, boolean ready) {
-        var serviceName = service.getMetadata().getName();
-        return new EndpointSliceBuilder()
+    private static final String READY_FILE = "/tmp/ready";
+
+    private static Deployment deployment(DeploymentId deploymentId, boolean ready) {
+        var labels = Map.of("app.contentgrid.com/deployment-id", deploymentId.toString());
+        var startup = ready ? "touch %s; exec sleep 3600".formatted(READY_FILE) : "exec sleep 3600";
+        return new DeploymentBuilder()
                 .withNewMetadata()
-                .withName(serviceName + "-test")
-                .withLabels(Map.of(
-                        "kubernetes.io/service-name", serviceName,
-                        "endpointslice.kubernetes.io/managed-by", "integration-test",
-                        "app.contentgrid.com/service-type", "api"
-                ))
+                .withName("integration-test-" + deploymentId)
                 .endMetadata()
-                .withAddressType("IPv4")
-                .addNewEndpoint()
-                .withAddresses("10.0.0.1")
-                .withNewConditions().withReady(ready).endConditions()
-                .endEndpoint()
-                .addNewPort().withName("http").withPort(NGINX.getFirstMappedPort()).withProtocol("TCP").endPort()
+                .withNewSpec()
+                .withReplicas(1)
+                .withNewSelector().withMatchLabels(labels).endSelector()
+                .withNewTemplate()
+                .withNewMetadata().withLabels(labels).endMetadata()
+                .withNewSpec()
+                .withTerminationGracePeriodSeconds(0L)
+                .addNewContainer()
+                .withName("app")
+                .withImage("docker.io/library/busybox:1.36")
+                .withCommand("sh", "-c", startup)
+                .withNewReadinessProbe()
+                    .withNewExec().withCommand("cat", READY_FILE).endExec()
+                    .withPeriodSeconds(1)
+                    .withFailureThreshold(1)
+                .endReadinessProbe()
+                .endContainer()
+                .endSpec()
+                .endTemplate()
+                .endSpec()
                 .build();
+    }
+
+    private static void setReady(KubernetesClient client, String namespace, DeploymentId deploymentId, boolean ready) {
+        var pod = client.pods().inNamespace(namespace)
+                .withLabel("app.contentgrid.com/deployment-id", deploymentId.toString())
+                .list().getItems().getFirst();
+        var command = ready ? "touch " + READY_FILE : "rm " + READY_FILE;
+        var stderr = new ByteArrayOutputStream();
+        try (var exec = client.pods().inNamespace(namespace).withName(pod.getMetadata().getName())
+                .inContainer("app")
+                .writingError(stderr)
+                .exec("sh", "-c", command)) {
+            assertThat(exec.exitCode().join()).as(stderr::toString).isZero();
+        }
     }
 
 }
