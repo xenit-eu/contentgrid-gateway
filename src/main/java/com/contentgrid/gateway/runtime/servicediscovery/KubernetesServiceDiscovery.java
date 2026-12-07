@@ -18,7 +18,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
-import java.util.stream.Stream;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cloud.client.ServiceInstance;
@@ -62,13 +61,13 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
                 .withLabelSelector(selector)
                 .runnableInformer(resyncInterval.toMillis())
                 .addIndexers(Map.of(INDEX_SLICE_BY_SERVICE_NAME, slice -> serviceNameOf(slice).map(List::of).orElse(List.of())))
-                .addEventHandler(new ReconcilingEventHandler<>(slice -> serviceNameOf(slice).stream()));
+                .addEventHandler(new ReconcilingEventHandler<>(KubernetesServiceDiscovery::serviceNameOf));
 
         this.serviceInformer = client.services()
                 .inNamespace(namespace)
                 .withLabelSelector(selector)
                 .runnableInformer(resyncInterval.toMillis())
-                .addEventHandler(new ReconcilingEventHandler<>(service -> Stream.of(service.getMetadata().getName())));
+                .addEventHandler(new ReconcilingEventHandler<>(service -> Optional.of(service.getMetadata().getName())));
 
         this.endpointSliceInformer.run();
         this.serviceInformer.run();
@@ -126,23 +125,21 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
     @RequiredArgsConstructor
     private class ReconcilingEventHandler<T> implements ResourceEventHandler<T> {
 
-        private final Function<T, Stream<String>> serviceNames;
+        private final Function<T, Optional<String>> serviceNameMapper;
 
         @Override
         public void onAdd(T obj) {
-            serviceNames.apply(obj).forEach(KubernetesServiceDiscovery.this::reconcile);
+            serviceNameMapper.apply(obj).ifPresent(KubernetesServiceDiscovery.this::reconcile);
         }
 
         @Override
         public void onUpdate(T oldObj, T newObj) {
-            Stream.concat(serviceNames.apply(oldObj), serviceNames.apply(newObj))
-                    .distinct()
-                    .forEach(KubernetesServiceDiscovery.this::reconcile);
+            serviceNameMapper.apply(newObj).ifPresent(KubernetesServiceDiscovery.this::reconcile);
         }
 
         @Override
         public void onDelete(T obj, boolean deletedFinalStateUnknown) {
-            serviceNames.apply(obj).forEach(KubernetesServiceDiscovery.this::reconcile);
+            serviceNameMapper.apply(obj).ifPresent(KubernetesServiceDiscovery.this::reconcile);
         }
     }
 
