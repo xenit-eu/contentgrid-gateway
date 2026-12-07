@@ -47,10 +47,9 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
     private SharedIndexInformer<EndpointSlice> endpointSliceInformer;
 
     private final Object lock = new Object();
-    private final Map<String, Offered> offered = new HashMap<>();
+    private final Map<String, ReadyService> readyServices = new HashMap<>();
 
-    private record Offered(ServiceInstance instance, String resourceVersion) {
-    }
+    private record ReadyService(ServiceInstance instance, String resourceVersion) {}
 
     // TODO this should by a bean-init method
     @Override
@@ -77,11 +76,11 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
     private void reconcile(String serviceName) {
         synchronized (lock) {
             var service = serviceInformer.getIndexer().byIndex(INDEX_SERVICE_BY_NAME, serviceName).stream().findFirst();
-            var previous = offered.get(serviceName);
+            var previous = readyServices.get(serviceName);
 
             if (service.isEmpty() || !hasReadyEndpoint(serviceName)) {
                 if (previous != null) {
-                    offered.remove(serviceName);
+                    readyServices.remove(serviceName);
                     serviceDeletedHandler.handleServiceDeleted(previous.instance());
                     log.info("{} deleted", previous.instance());
                 }
@@ -98,7 +97,7 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
             if (previous != null && !Objects.equals(previous.instance().getInstanceId(), instance.getInstanceId())) {
                 serviceDeletedHandler.handleServiceDeleted(previous.instance());
             }
-            offered.put(serviceName, new Offered(instance, resourceVersion));
+            readyServices.put(serviceName, new ReadyService(instance, resourceVersion));
             serviceAddedHandler.handleServiceAdded(instance);
             log.info("{} discovered", instance);
         }
