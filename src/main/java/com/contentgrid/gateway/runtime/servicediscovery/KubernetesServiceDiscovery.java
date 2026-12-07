@@ -11,11 +11,11 @@ import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.informers.ResourceEventHandler;
 import io.fabric8.kubernetes.client.informers.SharedIndexInformer;
 import java.time.Duration;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -46,8 +46,7 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
     private SharedIndexInformer<Service> serviceInformer;
     private SharedIndexInformer<EndpointSlice> endpointSliceInformer;
 
-    private final Object lock = new Object();
-    private final Map<String, ReadyService> readyServices = new HashMap<>();
+    private final Map<String, ReadyService> readyServices = new ConcurrentHashMap<>();
 
     private record ReadyService(ServiceInstance instance, String resourceVersion) {}
 
@@ -74,22 +73,20 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
     }
 
     private void reconcile(String serviceName) {
-        synchronized (lock) {
-            var service = serviceInformer.getIndexer().byIndex(INDEX_SERVICE_BY_NAME, serviceName).stream().findFirst();
-            var previous = readyServices.get(serviceName);
+        readyServices.compute(serviceName, (name, previous) -> {
+            var service = serviceInformer.getIndexer().byIndex(INDEX_SERVICE_BY_NAME, name).stream().findFirst();
 
-            if (service.isEmpty() || !hasReadyEndpoint(serviceName)) {
+            if (service.isEmpty() || !hasReadyEndpoint(name)) {
                 if (previous != null) {
-                    readyServices.remove(serviceName);
                     serviceDeletedHandler.handleServiceDeleted(previous.instance());
                     log.info("{} deleted", previous.instance());
                 }
-                return;
+                return null;
             }
 
             var resourceVersion = service.get().getMetadata().getResourceVersion();
             if (previous != null && previous.resourceVersion().equals(resourceVersion)) {
-                return;
+                return previous;
             }
 
             var instance = mapper.map(service.get());
@@ -97,10 +94,10 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
             if (previous != null && !Objects.equals(previous.instance().getInstanceId(), instance.getInstanceId())) {
                 serviceDeletedHandler.handleServiceDeleted(previous.instance());
             }
-            readyServices.put(serviceName, new ReadyService(instance, resourceVersion));
             serviceAddedHandler.handleServiceAdded(instance);
             log.info("{} discovered", instance);
-        }
+            return new ReadyService(instance, resourceVersion);
+        });
     }
 
     private boolean hasReadyEndpoint(String serviceName) {
