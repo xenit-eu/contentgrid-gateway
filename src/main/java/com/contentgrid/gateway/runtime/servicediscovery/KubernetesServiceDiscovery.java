@@ -1,6 +1,7 @@
 package com.contentgrid.gateway.runtime.servicediscovery;
 
 import com.contentgrid.gateway.runtime.config.kubernetes.KubernetesLabels;
+import com.contentgrid.gateway.runtime.servicediscovery.ReadyServiceReconciler.ReadyService;
 import io.fabric8.kubernetes.api.model.LabelSelector;
 import io.fabric8.kubernetes.api.model.LabelSelectorBuilder;
 import io.fabric8.kubernetes.api.model.Service;
@@ -18,12 +19,8 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.cloud.client.ServiceInstance;
 import org.springframework.cloud.kubernetes.fabric8.loadbalancer.Fabric8ServiceInstanceMapper;
 
-@Slf4j
-@RequiredArgsConstructor
 public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseable {
 
     private static final String SERVICE_NAME_LABEL = "kubernetes.io/service-name";
@@ -38,17 +35,21 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
     private final String namespace;
     private final Duration resyncInterval;
 
-    private final ServiceAddedHandler serviceAddedHandler;
-    private final ServiceDeletedHandler serviceDeletedHandler;
-
-    private final Fabric8ServiceInstanceMapper mapper;
+    private final ReadyServiceReconciler reconciler;
+    private final Map<String, ReadyService> readyServices = new ConcurrentHashMap<>();
 
     private SharedIndexInformer<Service> serviceInformer;
     private SharedIndexInformer<EndpointSlice> endpointSliceInformer;
 
-    private final Map<String, ReadyService> readyServices = new ConcurrentHashMap<>();
 
-    private record ReadyService(ServiceInstance instance, String resourceVersion) {}
+    public KubernetesServiceDiscovery(KubernetesClient client, String namespace, Duration resyncInterval,
+            ServiceAddedHandler serviceAddedHandler, ServiceDeletedHandler serviceDeletedHandler,
+            Fabric8ServiceInstanceMapper mapper) {
+        this.client = client;
+        this.namespace = namespace;
+        this.resyncInterval = resyncInterval;
+        this.reconciler = new ReadyServiceReconciler(mapper, serviceAddedHandler, serviceDeletedHandler);
+    }
 
     // TODO this should by a bean-init method
     @Override
@@ -58,7 +59,8 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
                 .inNamespace(namespace)
                 .withLabelSelector(selector)
                 .runnableInformer(resyncInterval.toMillis())
-                .addIndexers(Map.of(INDEX_SLICE_BY_SERVICE_NAME, slice -> serviceNameOf(slice).map(List::of).orElse(List.of())))
+                .addIndexers(Map.of(INDEX_SLICE_BY_SERVICE_NAME,
+                        slice -> serviceNameOf(slice).map(List::of).orElse(List.of())))
                 .addEventHandler(new ReconcilingEventHandler<>(KubernetesServiceDiscovery::serviceNameOf));
 
         this.serviceInformer = client.services()
@@ -66,38 +68,23 @@ public class KubernetesServiceDiscovery implements ServiceDiscovery, AutoCloseab
                 .withLabelSelector(selector)
                 .runnableInformer(resyncInterval.toMillis())
                 .addIndexers(Map.of(INDEX_SERVICE_BY_NAME, service -> List.of(service.getMetadata().getName())))
-                .addEventHandler(new ReconcilingEventHandler<>(service -> Optional.of(service.getMetadata().getName())));
+                .addEventHandler(
+                        new ReconcilingEventHandler<>(service -> Optional.of(service.getMetadata().getName())));
 
         this.endpointSliceInformer.run();
         this.serviceInformer.run();
     }
 
     private void reconcile(String serviceName) {
-        readyServices.compute(serviceName, (name, previous) -> {
-            var service = serviceInformer.getIndexer().byIndex(INDEX_SERVICE_BY_NAME, name).stream().findFirst();
-
-            if (service.isEmpty() || !hasReadyEndpoint(name)) {
-                if (previous != null) {
-                    serviceDeletedHandler.handleServiceDeleted(previous.instance());
-                    log.info("{} deleted", previous.instance());
-                }
-                return null;
-            }
-
-            var resourceVersion = service.get().getMetadata().getResourceVersion();
-            if (previous != null && previous.resourceVersion().equals(resourceVersion)) {
-                return previous;
-            }
-
-            var instance = mapper.map(service.get());
-            // a Service recreated under the same name has a new UID
-            if (previous != null && !Objects.equals(previous.instance().getInstanceId(), instance.getInstanceId())) {
-                serviceDeletedHandler.handleServiceDeleted(previous.instance());
-            }
-            serviceAddedHandler.handleServiceAdded(instance);
-            log.info("{} discovered", instance);
-            return new ReadyService(instance, resourceVersion);
-        });
+        readyServices.compute(serviceName, (name, previous) ->
+                // The reconciler logic is separated from its concurrency guards so it can be tested directly
+                // without needing to force race conditions to test certain cases.
+                reconciler.reconcile(
+                        previous,
+                        serviceInformer.getIndexer().byIndex(INDEX_SERVICE_BY_NAME, name).stream()
+                                .findFirst()
+                                .orElse(null),
+                        hasReadyEndpoint(name)));
     }
 
     private boolean hasReadyEndpoint(String serviceName) {
