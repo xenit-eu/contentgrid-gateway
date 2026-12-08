@@ -73,6 +73,8 @@ import org.testcontainers.utility.MountableFile;
 @Testcontainers
 public class KubernetesServiceDiscoveryIntegrationTest {
 
+    private static final String READY_FILE = "/tmp/ready";
+
     @Container
     private static final K3sContainer K8S = new K3sContainer(DockerImageName.parse("rancher/k3s:latest"));
 
@@ -624,8 +626,6 @@ public class KubernetesServiceDiscoveryIntegrationTest {
                     .build();
         }
     }
-
-    private static final String READY_FILE = "/tmp/ready";
 
     private static Deployment deployment(DeploymentId deploymentId, boolean ready) {
         var labels = Map.of("app.contentgrid.com/deployment-id", deploymentId.toString());
