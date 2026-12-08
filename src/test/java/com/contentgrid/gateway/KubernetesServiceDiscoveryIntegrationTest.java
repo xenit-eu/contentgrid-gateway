@@ -2,6 +2,12 @@ package com.contentgrid.gateway;
 
 import static io.fabric8.kubernetes.client.Config.fromKubeconfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.springframework.security.test.web.reactive.server.SecurityMockServerConfigurers.mockOidcLogin;
 import static org.springframework.security.test.web.reactive.server.SecurityMockServerConfigurers.springSecurity;
 import static org.testcontainers.shaded.org.awaitility.Awaitility.await;
@@ -18,6 +24,7 @@ import io.fabric8.kubernetes.api.model.ServiceBuilder;
 import io.fabric8.kubernetes.api.model.ServicePortBuilder;
 import io.fabric8.kubernetes.api.model.apps.Deployment;
 import io.fabric8.kubernetes.api.model.apps.DeploymentBuilder;
+import io.fabric8.kubernetes.api.model.discovery.v1.EndpointSliceBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientBuilder;
 import io.netty.resolver.HostsFileEntriesResolver;
@@ -27,6 +34,7 @@ import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
@@ -35,12 +43,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentMatcher;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.webtestclient.autoconfigure.AutoConfigureWebTestClient;
+import org.springframework.cloud.client.ServiceInstance;
 import org.springframework.cloud.gateway.config.HttpClientCustomizer;
 import org.springframework.cloud.gateway.route.Route;
 import org.springframework.cloud.gateway.route.RouteLocator;
@@ -48,6 +58,7 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -447,14 +458,14 @@ public class KubernetesServiceDiscoveryIntegrationTest {
                     .build()) {
                 client.resource(new NamespaceBuilder().withNewMetadata().withName(namespace).endMetadata().build()).create();
                 client.resource(service).inNamespace(namespace).create();
-                await("controller created an empty EndpointSlice")
+                await("Controller created an empty EndpointSlice")
                         .atMost(30, TimeUnit.SECONDS)
                         .until(() -> !client.discovery().v1().endpointSlices().inNamespace(namespace)
                                 .withLabel("kubernetes.io/service-name", service.getMetadata().getName())
                                 .withLabel("endpointslice.kubernetes.io/managed-by", "endpointslice-controller.k8s.io")
                                 .list().getItems().isEmpty());
                 client.resource(deployment(deploymentId, false)).inNamespace(namespace).create();
-                await("pod is running but not ready")
+                await("Pod is running but not ready")
                         .atMost(2, TimeUnit.MINUTES)
                         .until(() -> client.pods().inNamespace(namespace)
                                 .withLabel("app.contentgrid.com/deployment-id", deploymentId.toString())
@@ -462,31 +473,155 @@ public class KubernetesServiceDiscoveryIntegrationTest {
                                 .anyMatch(pod -> pod.getStatus().getContainerStatuses().stream()
                                         .anyMatch(status -> status.getState().getRunning() != null)));
 
-                await("not offered without a ready endpoint")
+                await("No ready service found")
                         .during(Duration.ofSeconds(3))
                         .atMost(Duration.ofSeconds(5))
                         .until(() -> serviceCatalog.findByApplicationId(appId).isEmpty());
 
                 setReady(client, namespace, deploymentId, true);
-                await("offered once an endpoint is ready")
+                await("Service is found once an endpoint is ready")
                         .atMost(30, TimeUnit.SECONDS)
                         .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).hasSize(1));
 
                 setReady(client, namespace, deploymentId, false);
-                await("withdrawn once no endpoint is ready")
+                await("No ready service found after endpoint became not-ready")
                         .atMost(30, TimeUnit.SECONDS)
                         .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).isEmpty());
 
                 setReady(client, namespace, deploymentId, true);
-                await("offered again once an endpoint is ready")
+                await("Service is found again")
                         .atMost(30, TimeUnit.SECONDS)
                         .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).hasSize(1));
 
                 client.resource(service).inNamespace(namespace).delete();
-                await("withdrawn once the service is deleted")
+                await("No ready service found after deleting the service")
                         .atMost(30, TimeUnit.SECONDS)
                         .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).isEmpty());
             }
+        }
+    }
+
+    @Nested
+    @Import(KindClientConfiguration.class)
+    @SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = {
+            "contentgrid.gateway.runtime-platform.enabled=true",
+            "spring.main.cloud-platform=kubernetes",
+            "servicediscovery.namespace=lifecycletest",
+            "servicediscovery.enabled=true"
+    })
+    class ServiceLifecycleTest {
+
+        private static final String NAMESPACE = "lifecycletest";
+
+        @MockitoSpyBean
+        ServiceCatalog serviceCatalog;
+
+        @Test
+        void updatedServiceIsNotDeleted() {
+            var appId = ApplicationId.random();
+            var deploymentId = DeploymentId.random();
+            var service = apiService("integration-test-updated-service", appId, deploymentId);
+
+            try (KubernetesClient client = new KubernetesClientBuilder().withConfig(fromKubeconfig(K8S.getKubeConfigYaml()))
+                    .build()) {
+                createNamespace(client);
+                var uid = client.resource(service).inNamespace(NAMESPACE).create().getMetadata().getUid();
+                client.resource(deployment(deploymentId, true)).inNamespace(NAMESPACE).create();
+                await("Found ready endpoint")
+                        .atMost(2, TimeUnit.MINUTES)
+                        .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).hasSize(1));
+
+                // a label change keeps the UID but bumps the resourceVersion
+                client.services().inNamespace(NAMESPACE).withName(service.getMetadata().getName())
+                        .edit(current -> new ServiceBuilder(current)
+                                .editMetadata().addToLabels("test.contentgrid.com/updated", "true").endMetadata()
+                                .build());
+
+                verify(serviceCatalog, timeout(30_000).times(2)).handleServiceAdded(argThat(hasInstanceId(uid)));
+
+                // an EndpointSlice change leaves the Service's resourceVersion as is, so it must not add it again
+                client.discovery().v1().endpointSlices().inNamespace(NAMESPACE)
+                        .withLabel("kubernetes.io/service-name", service.getMetadata().getName())
+                        .list().getItems()
+                        .forEach(slice -> client.resource(slice).inNamespace(NAMESPACE)
+                                .edit(current -> new EndpointSliceBuilder(current)
+                                        .editMetadata().addToAnnotations("test.contentgrid.com/touched", "true").endMetadata()
+                                        .build()));
+
+                verify(serviceCatalog, after(3_000).times(2)).handleServiceAdded(argThat(hasInstanceId(uid)));
+                verify(serviceCatalog, never()).handleServiceDeleted(argThat(hasInstanceId(uid)));
+            }
+        }
+
+        @Test
+        void recreatedServiceReplacesThePreviousInstance() {
+            var appId = ApplicationId.random();
+            var deploymentId = DeploymentId.random();
+            var service = apiService("integration-test-recreated-service", appId, deploymentId);
+
+            try (KubernetesClient client = new KubernetesClientBuilder().withConfig(fromKubeconfig(K8S.getKubeConfigYaml()))
+                    .build()) {
+                createNamespace(client);
+                var originalUid = client.resource(service).inNamespace(NAMESPACE).create().getMetadata().getUid();
+                client.resource(deployment(deploymentId, true)).inNamespace(NAMESPACE).create();
+                await("Found ready endpoint")
+                        .atMost(2, TimeUnit.MINUTES)
+                        .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId))
+                                .extracting(ServiceInstance::getInstanceId).containsExactly(originalUid));
+                verify(serviceCatalog, times(1)).handleServiceAdded(argThat(hasInstanceId(originalUid)));
+                verify(serviceCatalog, never()).handleServiceDeleted(argThat(hasInstanceId(originalUid)));
+
+                var serviceResource = client.services().inNamespace(NAMESPACE).withName(service.getMetadata().getName());
+                serviceResource.delete();
+                serviceResource.waitUntilCondition(Objects::isNull, 30, TimeUnit.SECONDS);
+                // waiting for the delete before recreating makes every later handler call come after it
+                verify(serviceCatalog, timeout(30_000).times(1)).handleServiceDeleted(argThat(hasInstanceId(originalUid)));
+
+                var recreatedUid = client.resource(service).inNamespace(NAMESPACE).create().getMetadata().getUid();
+                await("Only the new service is found")
+                        .atMost(30, TimeUnit.SECONDS)
+                        .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId))
+                                .extracting(ServiceInstance::getInstanceId).containsExactly(recreatedUid));
+                verify(serviceCatalog, times(1)).handleServiceAdded(argThat(hasInstanceId(recreatedUid)));
+                verify(serviceCatalog, never()).handleServiceDeleted(argThat(hasInstanceId(recreatedUid)));
+
+                serviceResource.delete();
+                await("No more services found")
+                        .atMost(30, TimeUnit.SECONDS)
+                        .untilAsserted(() -> assertThat(serviceCatalog.findByApplicationId(appId)).isEmpty());
+                verify(serviceCatalog, times(1)).handleServiceDeleted(argThat(hasInstanceId(recreatedUid)));
+                verify(serviceCatalog, times(1)).handleServiceAdded(argThat(hasInstanceId(originalUid)));
+                verify(serviceCatalog, times(1)).handleServiceDeleted(argThat(hasInstanceId(originalUid)));
+                verify(serviceCatalog, times(1)).handleServiceAdded(argThat(hasInstanceId(recreatedUid)));
+                verify(serviceCatalog, times(1)).handleServiceDeleted(argThat(hasInstanceId(recreatedUid)));
+            }
+        }
+
+        private static void createNamespace(KubernetesClient client) {
+            client.resource(new NamespaceBuilder().withNewMetadata().withName(NAMESPACE).endMetadata().build())
+                    .serverSideApply();
+        }
+
+        private static ArgumentMatcher<ServiceInstance> hasInstanceId(String instanceId) {
+            return instance -> instanceId.equals(instance.getInstanceId());
+        }
+
+        private static Service apiService(String name, ApplicationId appId, DeploymentId deploymentId) {
+            return new ServiceBuilder()
+                    .withNewMetadata()
+                    .withName(name)
+                    .withLabels(Map.of(
+                            "app.kubernetes.io/managed-by", "contentgrid",
+                            "app.contentgrid.com/service-type", "api",
+                            "app.contentgrid.com/application-id", appId.toString(),
+                            "app.contentgrid.com/deployment-id", deploymentId.toString()
+                    ))
+                    .endMetadata()
+                    .withNewSpec()
+                    .withPorts(new ServicePortBuilder().withPort(NGINX.getFirstMappedPort()).withName("http").build())
+                    .withSelector(Map.of("app.contentgrid.com/deployment-id", deploymentId.toString()))
+                    .endSpec()
+                    .build();
         }
     }
 
@@ -535,5 +670,4 @@ public class KubernetesServiceDiscoveryIntegrationTest {
             assertThat(exec.exitCode().join()).as(stderr::toString).isZero();
         }
     }
-
 }
