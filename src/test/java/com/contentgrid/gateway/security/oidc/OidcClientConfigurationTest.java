@@ -1,5 +1,6 @@
 package com.contentgrid.gateway.security.oidc;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.when;
 
@@ -13,9 +14,13 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.core.ResolvableType;
 import org.springframework.security.oauth2.client.registration.ClientRegistration;
 import org.springframework.security.oauth2.client.registration.ReactiveClientRegistrationRepository;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
+import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
+import org.springframework.security.oauth2.jwt.ReactiveJwtDecoderFactory;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 class OidcClientConfigurationTest {
@@ -82,4 +87,36 @@ class OidcClientConfigurationTest {
                 .build();
     }
 
+    @Nested
+    class JwsAlgorithms {
+
+        private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
+                .withUserConfiguration(OidcClientConfiguration.class);
+
+        private static final ResolvableType FACTORY_TYPE = ResolvableType.forClassWithGenerics(
+                ReactiveJwtDecoderFactory.class, ClientRegistration.class);
+
+        @Test
+        void defaultAllowsPs256AndRs256() {
+            contextRunner.run(context -> {
+                assertThat(context.getBeanProvider(FACTORY_TYPE).getIfAvailable())
+                        .isInstanceOf(OidcIdTokenDecoderFactory.class);
+                assertThat(context.getBean(OidcIdTokenProperties.class).getJwsAlgorithms())
+                        .containsExactly(SignatureAlgorithm.PS256, SignatureAlgorithm.RS256);
+            });
+        }
+
+        @Test
+        void allowlistIsConfigurable() {
+            contextRunner.withPropertyValues("contentgrid.gateway.oidc.id-token.jws-algorithms=PS256")
+                    .run(context -> assertThat(context.getBean(OidcIdTokenProperties.class).getJwsAlgorithms())
+                            .containsExactly(SignatureAlgorithm.PS256));
+        }
+
+        @Test
+        void unknownAlgorithm_failsStartup() {
+            contextRunner.withPropertyValues("contentgrid.gateway.oidc.id-token.jws-algorithms=none")
+                    .run(context -> assertThat(context).hasFailed());
+        }
+    }
 }
