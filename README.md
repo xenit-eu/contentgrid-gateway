@@ -86,6 +86,18 @@ testing.bootstrap:
 
 </details>
 
+### OIDC ID token verification
+
+ID tokens received on OIDC login (`oauth2Login`) and on token refresh are verified with keys from the provider's JWK Set URI.
+Only the configured signature algorithms are accepted.
+
+| Property                                         | Type            | Description                                                                 |
+|--------------------------------------------------|-----------------|-----------------------------------------------------------------------------|
+| `contentgrid.gateway.oidc.id-token.jws-algorithms` | list of strings | Signature algorithms accepted for ID tokens (Default: `PS256`, `RS256`) |
+
+`RS256` is only allowed for compatibility with IdPs that still sign with it, and while migrating an IdP to `PS256`.
+Once every IdP signs ID tokens with `PS256`, restrict this to `PS256`.
+
 ### Integrated user-info endpoint
 
 The gateway can expose an endpoint that provides information about the currently-authenticated user.
