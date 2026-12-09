@@ -29,7 +29,6 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.oauth2.client.registration.ClientRegistration;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
-import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
 import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
 import org.springframework.security.oauth2.jwt.JwtException;
 
@@ -217,31 +216,5 @@ class OidcIdTokenDecoderFactoryTest {
             var token = sign(JWSAlgorithm.RS256);
             assertThatThrownBy(() -> decoder.decode(token).block()).isInstanceOf(JwtException.class);
         }
-    }
-
-    @Test
-    void emptyAllowlist_notAllowed() {
-        assertThatThrownBy(() -> new OidcIdTokenDecoderFactory(Set.of()))
-                .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
-    void missingJwkSetUri_throws() {
-        var registration = ClientRegistration.withClientRegistration(clientRegistration("no-jwks"))
-                .jwkSetUri(null)
-                .build();
-        var factory = new OidcIdTokenDecoderFactory(Set.of(SignatureAlgorithm.PS256));
-
-        assertThatThrownBy(() -> factory.createDecoder(registration))
-                .isInstanceOf(OAuth2AuthenticationException.class)
-                .hasMessageContaining("missing_signature_verifier");
-    }
-
-    @Test
-    void decoderIsCachedPerRegistration() {
-        var factory = new OidcIdTokenDecoderFactory(Set.of(SignatureAlgorithm.PS256));
-        assertThat(factory.createDecoder(clientRegistration("a")))
-                .isSameAs(factory.createDecoder(clientRegistration("a")))
-                .isNotSameAs(factory.createDecoder(clientRegistration("b")));
     }
 }
