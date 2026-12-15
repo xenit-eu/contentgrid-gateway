@@ -14,9 +14,11 @@ server:
         same-site: lax
 
 logging.level:
-  reactor.netty.http.server.AccessLog: INFO
+  contentgrid.http.server.AccessLog: INFO
 
 spring:
+  application:
+    name: contentgrid-gateway
   cloud:
     gateway:
       server:
