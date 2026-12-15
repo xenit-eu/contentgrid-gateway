@@ -10,6 +10,7 @@ testing:
         authorities: '{"admin": "true"}'
 
 contentgrid.gateway.user-info.enabled: true
+contentgrid.logging.access.main.enabled: true
 
 spring:
   cloud:

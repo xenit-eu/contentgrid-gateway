@@ -57,7 +57,6 @@ tasks.register("runtimeBootRun",  BootRun.class) {
 	mainClass = tasks.bootRun.mainClass
 
 	systemProperty("spring.profiles.active", "bootRun,runtime")
-	environment("CONTENTGRID_LOGGING_ACCESS_MAIN_ENABLED", "true")
 }
 
 dependencies {
