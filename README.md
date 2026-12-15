@@ -58,6 +58,15 @@ This profile applies the following changes:
 
 ## Configuration
 
+### Logging
+
+The Gateway writes application logs to stdout as newline-delimited JSON. Access logging is off by default.
+
+* Set `contentgrid.logging.access.main.enabled=true` to log Gateway requests. `./gradlew runtimeBootRun` already enables this.
+* Set `contentgrid.logging.access.management.enabled=true` to log requests on a separate management port.
+
+Access logs include the query string, which can contain sensitive data.
+
 ### Testing properties
 
 Testing configuration allows setting up local users for testing.
