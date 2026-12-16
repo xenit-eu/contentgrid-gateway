@@ -2,7 +2,7 @@ version: '3.7'
 
 services:
   opa:
-    image: ${OPENPOLICYAGENT_DOCKER_IMAGE:-docker.io/openpolicyagent/opa:1.22.4-debug@sha256:bc5909a9ee68feaac292690909361ec489383dad61e72e5c7e84696fab041977}
+    image: ${OPENPOLICYAGENT_DOCKER_IMAGE:-docker.io/openpolicyagent/opa:1.23.0-debug@sha256:55d0a4ec4015d1e37b90d642383c7fc669a73bb29674a569dcba8b4b4e9204a3}
     ports:
       - "8181:8181"
     # WARNING: OPA is NOT running with an authorization policy configured. This

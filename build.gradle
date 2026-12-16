@@ -57,7 +57,6 @@ tasks.register("runtimeBootRun",  BootRun.class) {
 	mainClass = tasks.bootRun.mainClass
 
 	systemProperty("spring.profiles.active", "bootRun,runtime")
-	systemProperty("reactor.netty.http.server.accessLogEnabled", "true")
 }
 
 dependencies {
@@ -73,6 +72,12 @@ dependencies {
 	implementation 'io.micrometer:micrometer-registry-otlp'
 
 	implementation 'io.opentelemetry:opentelemetry-exporter-otlp'
+
+	implementation('com.contentgrid.common:contentgrid-common-spring-boot-starter:0.2.1') {
+		capabilities {
+			requireFeature('spring-boot-4')
+		}
+	}
 
 	implementation platform('com.contentgrid.thunx:thunx-bom:0.18.0')
 	implementation 'com.contentgrid.thunx:thunx-gateway-spring-boot-starter'
@@ -115,7 +120,7 @@ dependencies {
 	testFixturesCompileOnly 'org.projectlombok:lombok'
 	testFixturesAnnotationProcessor 'org.projectlombok:lombok'
 
-	testFixturesApi 'com.nimbusds:nimbus-jose-jwt:10.10'
+	testFixturesApi 'com.nimbusds:nimbus-jose-jwt:10.11'
 	testFixturesApi 'org.assertj:assertj-core'
 	testFixturesApi 'org.bouncycastle:bcprov-jdk18on:1.87'
 	testFixturesApi 'org.springframework:spring-webflux'

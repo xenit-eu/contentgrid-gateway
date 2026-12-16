@@ -58,6 +58,15 @@ This profile applies the following changes:
 
 ## Configuration
 
+### Logging
+
+The Gateway writes application logs to stdout as newline-delimited JSON. Access logging is off by default.
+
+* Set `contentgrid.logging.access.main.enabled=true` to log Gateway requests. The `bootRun` profile already enables this.
+* Set `contentgrid.logging.access.management.enabled=true` to log requests on a separate management port.
+
+Access logs include the query string, which can contain sensitive data.
+
 ### Testing properties
 
 Testing configuration allows setting up local users for testing.
@@ -85,6 +94,18 @@ testing.bootstrap:
 ```
 
 </details>
+
+### OIDC ID token verification
+
+ID tokens received on OIDC login (`oauth2Login`) and on token refresh are verified with keys from the provider's JWK Set URI.
+Only the configured signature algorithms are accepted.
+
+| Property                                         | Type            | Description                                                                 |
+|--------------------------------------------------|-----------------|-----------------------------------------------------------------------------|
+| `contentgrid.gateway.oidc.id-token.jws-algorithms` | list of strings | Signature algorithms accepted for ID tokens (Default: `PS256`, `RS256`) |
+
+`RS256` is only allowed for compatibility with IdPs that still sign with it, and while migrating an IdP to `PS256`.
+Once every IdP signs ID tokens with `PS256`, restrict this to `PS256`.
 
 ### Integrated user-info endpoint
 
